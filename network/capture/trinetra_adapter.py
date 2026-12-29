@@ -37,6 +37,9 @@ MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
 CATEGORY_MAP: dict[str, str] = {
     "port_scan": "Port Scan",
     "arp_spoofing": "ARP Spoofing",
+    "password_guessing": "Password Guessing",
+    "syn_flood": "SYN Flood",
+    "large_upload": "Large Upload",
 }
 
 THREAT_SCORE_BY_SEVERITY: dict[str, float] = {
@@ -87,22 +90,88 @@ def translate_alert(
     offending_ip: str,
     external_id: str | None = None,
 ) -> dict[str, Any]:
-    """Convert internal alert dict to TRINETRA AlertIn payload."""
-    raw_type = str(alert.get("type", "")).lower()
-    category = CATEGORY_MAP.get(raw_type, raw_type.replace("_", " ").title() or "Suspicious Activity")
+    """Convert internal TRINETRA alerts into backend AlertIn payloads."""
+
+    # Support both network and ML detection formats
+    raw_type = str(
+        alert.get("detection_type")
+        or alert.get("type")
+        or ""
+    ).strip().lower()
+
+    category = CATEGORY_MAP.get(
+        raw_type,
+        raw_type.replace("_", " ").title()
+    )
+
+    if not category:
+        category = "Suspicious Activity"
+
+    # Validate severity
     severity = str(alert.get("severity", "medium")).lower()
+
     if severity not in THREAT_SCORE_BY_SEVERITY:
         severity = "medium"
 
+    # Map internal detection source to backend source
+    internal_source = alert.get("source")
+
+    if internal_source == "ml_model":
+        detection_source = "ml-detection"
+        prefix = "ml-"
+
+    elif internal_source == "hybrid":
+        detection_source = "ml-detection"
+        prefix = "ml-"
+
+    else:
+        detection_source = "network-data"
+        prefix = "net-"
+
+    # Convert internal threat score (0-100) to backend scale (0-1)
+    raw_score = alert.get("threat_score")
+
+    if raw_score is not None:
+        if (
+            isinstance(raw_score, bool)
+            or not isinstance(raw_score, (int, float))
+            or not 0 <= raw_score <= 100
+        ):
+            raise ValueError("Invalid internal threat score")
+
+        threat_score = round(raw_score / 100, 4)
+
+    else:
+        threat_score = THREAT_SCORE_BY_SEVERITY[severity]
+
+    # Support both MITRE formats
+    mitre_data = alert.get("mitre_attack")
+
+    if isinstance(mitre_data, dict):
+        mitre_technique = mitre_data.get("technique_id")
+    else:
+        mitre_technique = alert.get("mitre_id")
+
+    # Support both timestamp field names
+    detected_at = (
+        alert.get("timestamp")
+        or alert.get("detected_at")
+    )
+
+    if not detected_at:
+        raise ValueError("Alert timestamp is required")
+
     return {
-        "external_id": external_id or f"net-{uuid.uuid4().hex[:12]}",
+        "external_id": (
+            external_id or f"{prefix}{uuid.uuid4().hex[:12]}"
+        ),
         "device_ip": offending_ip,
         "category": category[:60],
         "severity": severity,
-        "detection_source": "network-data",
-        "mitre_technique": alert.get("mitre_id") or None,
-        "threat_score": THREAT_SCORE_BY_SEVERITY[severity],
-        "detected_at": alert["timestamp"],
+        "detection_source": detection_source,
+        "mitre_technique": mitre_technique,
+        "threat_score": threat_score,
+        "detected_at": detected_at,
     }
 
 
